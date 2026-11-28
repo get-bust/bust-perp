@@ -13,8 +13,9 @@
 //!   last minute is paid as a fee, up to a limit past which nothing opens;
 //! - a fresh mark and a keeper sample within the window.
 //!
-//! `settle` is bust-program's settlement, `caps` its open interest caps, `twap` the mark program's average and
-//! `buckets` the matcher's samples, each kept here without the chain around them.
+//! `settle` is bust-program's settlement, `caps` its open interest caps; `twap`, `pools` and `quote` are the mark
+//! program's average, pool layouts and Pyth reading, and `buckets` the matcher's samples, each kept here without the
+//! chain around them.
 
 #![forbid(unsafe_code)]
 
@@ -22,6 +23,8 @@ pub mod buckets;
 pub mod caps;
 pub mod gap;
 pub mod open;
+pub mod pools;
+pub mod quote;
 pub mod settle;
 pub mod twap;
 
