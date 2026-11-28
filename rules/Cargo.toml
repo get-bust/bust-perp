@@ -1,0 +1,14 @@
+[package]
+name = "bust-perp-rules"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The memecoin perp's rules in plain integers: Bust's settlement against an empty vault, priced by a pool's time-weighted average"
+license-file = "../../LICENSE"
+
+[lib]
+name = "bust_perp_rules"
+
+[dependencies]
+
+[workspace]
