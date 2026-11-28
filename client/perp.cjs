@@ -9,6 +9,8 @@
 //     close <position>
 //     show                         the vault, the market, the trader and every position
 //     keeper [secs]                update and sample every market, liquidate, pay the queue, claim tickets
+//     set-market <window_s> [status]  the market's settings with another window (status 0 active, 1 close only)
+//     fund <keypair> <sol> <usdc>  the house sends a devnet trader SOL for fees and collateral to trade with
 //
 // Keys: HOUSE_KEYPAIR (admin, default ~/.config/solana/id.json), KEEPER_KEYPAIR (default keys/keeper.json),
 // TRADER_KEYPAIR (default keys/trader.json). The RPC address is never printed: it can carry a key.
@@ -167,6 +169,27 @@ async function addMarket(file) {
   console.log(`market ${market.toBase58()} on pool ${p.pool} (${sig})`);
 }
 
+async function setMarket(window, status = 0) {
+  const admin = house();
+  const s = state();
+  const sig = await send([ix("set_market", [r(admin.publicKey, true), r(config()), w(new PublicKey(s.market.address))], settings({ ...SETTINGS, window_sec: window }), u8(status))], [admin]);
+  console.log(`market window ${window} s, status ${status} (${sig})`);
+}
+
+async function fund(file, sol, amount) {
+  const from = house();
+  const to = load(file).publicKey;
+  const mint = new PublicKey(state().usdcMint);
+  const src = spl.getAssociatedTokenAddressSync(mint, from.publicKey);
+  const dst = spl.getAssociatedTokenAddressSync(mint, to);
+  const ixs = [
+    SystemProgram.transfer({ fromPubkey: from.publicKey, toPubkey: to, lamports: Math.round(sol * 1e9) }),
+    spl.createAssociatedTokenAccountIdempotentInstruction(from.publicKey, dst, to, mint),
+    spl.createTransferInstruction(src, dst, from.publicKey, BigInt(Math.round(amount * 1e6))),
+  ];
+  console.log(`funded ${to.toBase58()} with ${sol} SOL and ${amount} USDC (${await send(ixs, [from])})`);
+}
+
 async function user(amount) {
   const t = trader();
   const s = state();
@@ -280,6 +303,8 @@ const commands = {
   close: () => close(args[0]),
   show: () => show(),
   keeper: () => keeperRun(Number(args[0] || 15)),
+  "set-market": () => setMarket(Number(args[0]), Number(args[1] || 0)),
+  fund: () => fund(args[0], Number(args[1]), Number(args[2])),
 };
 if (!commands[cmd]) {
   console.log("commands: " + Object.keys(commands).join(", "));
