@@ -38,6 +38,18 @@ pub fn spot_in_collateral(base: u64, quote: u64, contract_base_atoms: u64, price
     u64::try_from(p).ok().filter(|&p| p > 0)
 }
 
+/// The pool's price in collateral atoms per contract when its quote token has no oracle and is priced by its own pool
+/// against the collateral, as aggregators price it: `token` and `usdc` are that pool's two reserves, so the quote
+/// token is worth `usdc / token` collateral atoms an atom.
+pub fn spot_through_pool(base: u64, quote: u64, contract_base_atoms: u64, token: u64, usdc: u64) -> Option<u64> {
+    if base == 0 || quote == 0 || token == 0 || usdc == 0 {
+        return None;
+    }
+    let num = (quote as u128).checked_mul(contract_base_atoms as u128)?.checked_mul(usdc as u128)?;
+    let den = (base as u128).checked_mul(token as u128)?;
+    u64::try_from(num / den).ok().filter(|&p| p > 0)
+}
+
 /// Holds a sample within `max_step_bps` of the price before it, so one transaction that pushes the pool and samples
 /// it can move the average only one step. Zero turns the limit off.
 pub fn clamp_step(spot: u64, last: u64, max_step_bps: u64) -> u64 {
@@ -91,6 +103,17 @@ pub fn mark_now(obs: &[Obs], last_price: u64, now: i64, window: i64) -> Option<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_coin_quoted_in_a_token_is_priced_through_that_token_s_usdc_pool() {
+        // two PumpSwap pools as read on mainnet on 2026-11-29, all 6 decimals: a coin quoted in a token (1.7805 tokens a
+        // coin) and that token's own pool against USDC ($0.0025624 a token): $0.004562 a coin, against the 0.00454 to
+        // 0.00465 an aggregator showed
+        let spot = spot_through_pool(35_521_841_000_000, 63_247_381_000_000, 1_000_000, 3_543_660_873_000_000, 9_080_265_000_000);
+        assert_eq!(spot, Some(4_562));
+        assert_eq!(spot_through_pool(1, 1, 1, 0, 1), None);
+        assert_eq!(spot_through_pool(u64::MAX, u64::MAX, u64::MAX, 1, u64::MAX), None);
+    }
 
     /// Observations for a price path given as (seconds held, price), starting at t = 0.
     fn path(steps: &[(i64, u64)]) -> Vec<Obs> {
