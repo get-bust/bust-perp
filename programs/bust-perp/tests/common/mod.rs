@@ -98,7 +98,28 @@ pub struct Env {
     pub now: i64,
     /// A pool quoted in SOL is priced in dollars with this Pyth account
     pub quote_price: Option<Pubkey>,
+    /// A pool quoted in a token with no oracle is priced through that token's own pool against the collateral
+    pub quote_pool: Option<QuotePool>,
 }
+
+#[derive(Clone, Copy)]
+pub struct QuotePool {
+    pub pool: Pubkey,
+    pub token_vault: Pubkey,
+    pub usdc_vault: Pubkey,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum QuoteKind {
+    Usdc,
+    Sol,
+    Token,
+}
+
+/// The token pool: 1M tokens in the coin's pool, and the token's own pool of 50M tokens against 100,000 USDC ($0.002)
+pub const TOKEN_IN_POOL: u64 = 1_000_000_000_000;
+pub const TOKEN_POOL_TOKENS: u64 = 50_000_000_000_000;
+pub const TOKEN_POOL_USDC: u64 = 100_000_000_000;
 
 pub const SOL_USD: [u8; 32] = [0xef; 32];
 /// PriceUpdateV2's discriminator
@@ -112,15 +133,33 @@ impl Env {
     }
 
     pub fn with_params(params: Params) -> Self {
-        Self::build(params, false)
+        Self::build(params, QuoteKind::Usdc)
     }
 
     /// The same market on a pool quoted in SOL (9 decimals) at $80 a SOL: 500M coins against 25 SOL, $4 a contract
     pub fn with_sol_pool() -> Self {
-        Self::build(Params::DEFAULT, true)
+        Self::build(Params::DEFAULT, QuoteKind::Sol)
     }
 
-    fn build(params: Params, sol: bool) -> Self {
+    /// The same market on a pool quoted in a token Pyth does not keep on chain: 500M coins against 1M tokens,
+    /// the token at $0.002 in its own pool against the collateral, $4 a contract
+    pub fn with_token_pool() -> Self {
+        Self::build(Params::DEFAULT, QuoteKind::Token)
+    }
+
+    /// A PumpSwap pool written into the bank: base mint at 43, quote mint at 75, base vault at 139, quote vault at 171
+    fn write_pumpswap_pool(&mut self, key: Pubkey, base_mint: &Pubkey, quote_mint: &Pubkey, base_vault: &Pubkey, quote_vault: &Pubkey) {
+        let mut data = vec![0u8; 300];
+        data[43..75].copy_from_slice(base_mint.as_ref());
+        data[75..107].copy_from_slice(quote_mint.as_ref());
+        data[139..171].copy_from_slice(base_vault.as_ref());
+        data[171..203].copy_from_slice(quote_vault.as_ref());
+        let lamports = self.svm.minimum_balance_for_rent_exemption(data.len());
+        self.svm.set_account(key, Account { lamports, data, owner: PUMPSWAP, executable: false, rent_epoch: 0 }).unwrap();
+    }
+
+    fn build(params: Params, quote: QuoteKind) -> Self {
+        let sol = quote == QuoteKind::Sol;
         let mut svm = LiteSVM::new();
         let bytes = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/deploy/bust_perp.so"));
         svm.add_program(bust_perp::id(), bytes).unwrap();
@@ -143,31 +182,60 @@ impl Env {
             market: Pubkey::default(),
             now: NOW,
             quote_price: None,
+            quote_pool: None,
         };
         env.mint = env.create_mint(6);
         env.coin = env.create_mint(6);
         let pool_authority = Pubkey::new_unique();
         let (coin, usdc_mint) = (env.coin, env.mint);
-        let quote_mint = if sol { env.create_mint(9) } else { usdc_mint };
+        let quote_mint = match quote {
+            QuoteKind::Usdc => usdc_mint,
+            QuoteKind::Sol => env.create_mint(9),
+            QuoteKind::Token => env.create_mint(6),
+        };
         env.base_vault = env.token_account_of(&coin, &pool_authority, POOL_COINS);
-        env.quote_vault = env.token_account_of(&quote_mint, &pool_authority, if sol { 25_000_000_000 } else { usdc(2_000.0) });
+        let quote_amount = match quote {
+            QuoteKind::Usdc => usdc(2_000.0),
+            QuoteKind::Sol => 25_000_000_000,
+            QuoteKind::Token => TOKEN_IN_POOL,
+        };
+        env.quote_vault = env.token_account_of(&quote_mint, &pool_authority, quote_amount);
         if sol {
             let key = Pubkey::new_unique();
             env.quote_price = Some(key);
             env.set_sol_price(80.0, NOW);
         }
-        // PumpSwap's pool: base mint at 43, quote mint at 75, base vault at 139, quote vault at 171
-        let mut data = vec![0u8; 300];
-        data[43..75].copy_from_slice(coin.as_ref());
-        data[75..107].copy_from_slice(quote_mint.as_ref());
-        data[139..171].copy_from_slice(env.base_vault.as_ref());
-        data[171..203].copy_from_slice(env.quote_vault.as_ref());
-        let lamports = env.svm.minimum_balance_for_rent_exemption(data.len());
-        env.svm.set_account(env.pool, Account { lamports, data, owner: PUMPSWAP, executable: false, rent_epoch: 0 }).unwrap();
+        if quote == QuoteKind::Token {
+            let authority = Pubkey::new_unique();
+            let token_vault = env.token_account_of(&quote_mint, &authority, TOKEN_POOL_TOKENS);
+            let usdc_vault = env.token_account_of(&usdc_mint, &authority, TOKEN_POOL_USDC);
+            let pool = Pubkey::new_unique();
+            env.write_pumpswap_pool(pool, &quote_mint, &usdc_mint, &token_vault, &usdc_vault);
+            env.quote_pool = Some(QuotePool { pool, token_vault, usdc_vault });
+        }
+        let (pool, base_vault, quote_vault) = (env.pool, env.base_vault, env.quote_vault);
+        env.write_pumpswap_pool(pool, &coin, &quote_mint, &base_vault, &quote_vault);
         env.market = market_pda(&env.pool);
         env.initialize(params).unwrap();
         env.add_market_quoted(SETTINGS, quote_mint, if sol { 9 } else { 6 }).unwrap();
         env
+    }
+
+    /// The quote token's dollar price in its own pool, keeping its tokens
+    pub fn set_token_price(&mut self, price: f64) {
+        let q = self.quote_pool.unwrap();
+        let tokens = self.token_balance(&q.token_vault);
+        self.set_balance(q.usdc_vault, (tokens as f64 / 1e6 * price * 1e6).round() as u64);
+    }
+
+    /// The account in the quote price's place: the Pyth account, or the quote token's vault in its own pool
+    fn quote_price_account(&self) -> Option<Pubkey> {
+        self.quote_pool.map(|q| q.token_vault).or(self.quote_price)
+    }
+
+    /// Accounts after the instruction's own: the quote token's collateral vault, for a pool priced through it
+    pub fn quote_extra(&self) -> Vec<AccountMeta> {
+        self.quote_pool.map(|q| vec![AccountMeta::new_readonly(q.usdc_vault, false)]).unwrap_or_default()
     }
 
     /// Writes the Pyth SOL/USD account: `price` dollars at expo -8, a 0.01% confidence, published at `t`
@@ -237,7 +305,14 @@ impl Env {
     /// Sets the pool's price, in USDC a contract, keeping its coins. A SOL pool holds that much in SOL at $80
     pub fn set_pool_price(&mut self, price: f64) {
         let dollars = price * (POOL_COINS / CONTRACT) as f64;
-        let quote = if self.quote_price.is_some() { (dollars / 80.0 * 1e9).round() as u64 } else { usdc(dollars) };
+        let quote = if let Some(q) = self.quote_pool {
+            let token_price = (self.token_balance(&q.usdc_vault) as f64) / (self.token_balance(&q.token_vault) as f64);
+            (dollars / token_price * 1e6).round() as u64
+        } else if self.quote_price.is_some() {
+            (dollars / 80.0 * 1e9).round() as u64
+        } else {
+            usdc(dollars)
+        };
         let (base, q) = (self.base_vault, self.quote_vault);
         self.set_balance(base, POOL_COINS);
         self.set_balance(q, quote);
@@ -279,20 +354,27 @@ impl Env {
 
     fn add_market_quoted(&mut self, settings: MarketSettings, quote_mint: Pubkey, quote_decimals: u8) -> Result<(), String> {
         let feed_id = if self.quote_price.is_some() { SOL_USD } else { [0; 32] };
+        // a token priced through its own pool: that pool in the quote price's place, its two vaults after
+        let (quote_price, extra) = match self.quote_pool {
+            Some(q) => (Some(q.pool), vec![AccountMeta::new_readonly(q.token_vault, false), AccountMeta::new_readonly(q.usdc_vault, false)]),
+            None => (self.quote_price, vec![]),
+        };
+        let mut metas = bust_perp::accounts::AddMarket {
+            admin: self.admin.pubkey(),
+            config: config(),
+            market: self.market,
+            pool: self.pool,
+            base_vault: self.base_vault,
+            quote_vault: self.quote_vault,
+            quote_price,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None);
+        metas.extend(extra);
         let ix = Instruction::new_with_bytes(
             bust_perp::id(),
             &bust_perp::instruction::AddMarket { contract_base_atoms: CONTRACT, quote_mint, quote_feed_id: feed_id, quote_decimals, settings }.data(),
-            bust_perp::accounts::AddMarket {
-                admin: self.admin.pubkey(),
-                config: config(),
-                market: self.market,
-                pool: self.pool,
-                base_vault: self.base_vault,
-                quote_vault: self.quote_vault,
-                quote_price: self.quote_price,
-                system_program: system_program::ID,
-            }
-            .to_account_metas(None),
+            metas,
         );
         let admin = self.admin.insecure_clone();
         self.send(&[ix], &[&admin])
@@ -309,19 +391,19 @@ impl Env {
     }
 
     fn read_pool_accounts(&self) -> bust_perp::accounts::ReadPool {
-        bust_perp::accounts::ReadPool { market: self.market, pool: self.pool, base_vault: self.base_vault, quote_vault: self.quote_vault, quote_price: self.quote_price }
+        bust_perp::accounts::ReadPool { market: self.market, pool: self.pool, base_vault: self.base_vault, quote_vault: self.quote_vault, quote_price: self.quote_price_account() }
     }
 
     pub fn update_ix(&self) -> Instruction {
-        Instruction::new_with_bytes(bust_perp::id(), &bust_perp::instruction::UpdateMark {}.data(), self.read_pool_accounts().to_account_metas(None))
+        let mut metas = self.read_pool_accounts().to_account_metas(None);
+        metas.extend(self.quote_extra());
+        Instruction::new_with_bytes(bust_perp::id(), &bust_perp::instruction::UpdateMark {}.data(), metas)
     }
 
     pub fn sample_ix(&self) -> Instruction {
-        Instruction::new_with_bytes(
-            bust_perp::id(),
-            &bust_perp::instruction::SamplePool {}.data(),
-            bust_perp::accounts::SamplePool { keeper: self.keeper.pubkey(), config: config(), read: self.read_pool_accounts() }.to_account_metas(None),
-        )
+        let mut metas = bust_perp::accounts::SamplePool { keeper: self.keeper.pubkey(), config: config(), read: self.read_pool_accounts() }.to_account_metas(None);
+        metas.extend(self.quote_extra());
+        Instruction::new_with_bytes(bust_perp::id(), &bust_perp::instruction::SamplePool {}.data(), metas)
     }
 
     /// The keeper's tick: an observation of the average and a sample of the pool
@@ -398,25 +480,23 @@ impl Env {
 
     pub fn open_ix(&self, owner: &Pubkey, authority: &Pubkey, side: Side, margin: u64, leverage: u16, max_gap_fee: u64) -> Instruction {
         let id = self.user_state(owner).next_position_id;
-        Instruction::new_with_bytes(
-            bust_perp::id(),
-            &bust_perp::instruction::OpenPosition { side, margin, leverage, max_gap_fee }.data(),
-            bust_perp::accounts::Open {
-                authority: *authority,
-                payer: *authority,
-                config: config(),
-                vault: vault(),
-                market: self.market,
-                user: user_pda(owner),
-                position: position_pda(owner, id),
-                pool: self.pool,
-                base_vault: self.base_vault,
-                quote_vault: self.quote_vault,
-                quote_price: self.quote_price,
-                system_program: system_program::ID,
-            }
-            .to_account_metas(None),
-        )
+        let mut metas = bust_perp::accounts::Open {
+            authority: *authority,
+            payer: *authority,
+            config: config(),
+            vault: vault(),
+            market: self.market,
+            user: user_pda(owner),
+            position: position_pda(owner, id),
+            pool: self.pool,
+            base_vault: self.base_vault,
+            quote_vault: self.quote_vault,
+            quote_price: self.quote_price_account(),
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None);
+        metas.extend(self.quote_extra());
+        Instruction::new_with_bytes(bust_perp::id(), &bust_perp::instruction::OpenPosition { side, margin, leverage, max_gap_fee }.data(), metas)
     }
 
     /// Opens at `leverage` with a fee limit of the whole margin; returns the position

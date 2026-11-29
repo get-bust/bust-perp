@@ -272,3 +272,36 @@ fn a_pool_quoted_in_sol_is_priced_in_dollars_with_pyth() {
     assert_eq!(env.user_state(&t.key()).queued, settle::fee_of(usdc(10.0), 980_000));
     env.assert_invariant();
 }
+
+#[test]
+fn a_pool_quoted_in_a_token_is_priced_through_the_token_s_own_pool() {
+    let mut env = Env::with_token_pool();
+    // 1M tokens at $0.002 against 500 contracts: $4 a contract
+    assert_eq!(env.mark(), 4_000_000);
+    env.advance(15);
+    env.tick();
+    let t = env.trader(100.0);
+    let p = env.open(&t, Side::Long, usdc(10.0), 10).unwrap();
+    // the token itself goes up 10% in its own pool: the coin's dollar price with it
+    env.set_token_price(0.0022);
+    for _ in 0..160 {
+        env.advance(15);
+        env.tick();
+    }
+    assert_eq!(env.mark(), 4_400_000);
+    // the token's vault or its collateral vault swapped for another account, or the collateral vault left out: refused
+    let fake = env.token_account_of(&env.mint.clone(), &Pubkey::new_unique(), usdc(1_000_000.0));
+    let q = env.quote_pool.unwrap();
+    for real in [q.token_vault, q.usdc_vault] {
+        let mut ix = env.open_ix(&t.key(), &t.key(), Side::Long, usdc(1.0), 10, u64::MAX);
+        let at = ix.accounts.iter().position(|m| m.pubkey == real).unwrap();
+        ix.accounts[at].pubkey = fake;
+        expect_err(env.send(&[ix], &[&t.kp]), "WrongAccount");
+    }
+    let mut ix = env.open_ix(&t.key(), &t.key(), Side::Long, usdc(1.0), 10, u64::MAX);
+    ix.accounts.pop();
+    expect_err(env.send(&[ix], &[&t.kp]), "WrongAccount");
+    env.close(&t, &p).unwrap();
+    assert_eq!(env.user_state(&t.key()).queued, settle::fee_of(usdc(10.0), 980_000));
+    env.assert_invariant();
+}

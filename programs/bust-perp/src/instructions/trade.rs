@@ -71,7 +71,7 @@ pub fn handle_open(ctx: Context<Open>, side: Side, margin: u64, leverage: u16, m
     require!(m.status == MARKET_ACTIVE, PerpError::MarketClosed);
     let mark = m.mark_now(now).ok_or(PerpError::ShortHistory)?;
     let price_ai = a.quote_price.as_ref().map(|a| a.to_account_info());
-    let pool = read_pool(&m, &a.pool, &a.base_vault, &a.quote_vault, price_ai.as_ref(), now)?.map(|(base_reserve, spot)| {
+    let pool = read_pool(&m, &a.pool, &a.base_vault, &a.quote_vault, price_ai.as_ref(), ctx.remaining_accounts.first(), now)?.map(|(base_reserve, spot)| {
         let (high, low) = buckets::range(&m.buckets(), m.sample_window_sec, now, spot);
         PoolView { base_reserve, spot, high, low }
     });

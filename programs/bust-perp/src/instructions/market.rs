@@ -5,6 +5,10 @@
 //! average that transaction sees; it counts from then on, and it is held within `max_step_bps` of the one before.
 //! `sample` adds the pool's price to the keeper's buckets for the gap; only the keeper may, so that a trader can never
 //! be the only one sampling.
+//!
+//! The quote token's dollars come from Pyth (SOL), or, for a token Pyth does not keep on chain, from that
+//! token's own PumpSwap pool against the collateral, as aggregators price it. Then every instruction that reads the
+//! pool takes the token's vault in the quote price's place and the collateral vault as its first remaining account.
 
 use anchor_lang::prelude::*;
 use bust_perp_rules::{buckets, pools, quote, twap, twap::Obs};
@@ -34,14 +38,27 @@ fn token_amount(ai: &AccountInfo) -> Result<u64> {
 
 /// The pool's coin reserve in base atoms and its price in collateral atoms per contract, or None when it cannot be
 /// read now (not open for swaps, or a stale or wide quote price). An account that is not the market's is an error.
-pub fn read_pool(m: &Market, pool: &AccountInfo, base: &AccountInfo, quote_vault: &AccountInfo, price: Option<&AccountInfo>, now: i64) -> Result<Option<(u64, u64)>> {
+/// `price` is the Pyth account, or the quote token's vault in its own pool with `quote_usdc` that pool's collateral vault.
+pub fn read_pool(
+    m: &Market,
+    pool: &AccountInfo,
+    base: &AccountInfo,
+    quote_vault: &AccountInfo,
+    price: Option<&AccountInfo>,
+    quote_usdc: Option<&AccountInfo>,
+    now: i64,
+) -> Result<Option<(u64, u64)>> {
     require!(*pool.key == m.pool && *base.key == m.base_vault && *quote_vault.key == m.quote_vault, PerpError::WrongAccount);
     require!(pool_kind(pool.owner) == Some(m.pool_kind), PerpError::WrongAccount);
     let (base_amount, quote_amount) = (token_amount(base)?, token_amount(quote_vault)?);
     let Some((base_reserve, quote_reserve)) = pools::reserves(m.pool_kind, &pool.try_borrow_data()?, m.base_side, base_amount, quote_amount, now) else {
         return Ok(None);
     };
-    let spot = if m.quote_feed == Pubkey::default() {
+    let spot = if m.quote_source == QUOTE_FROM_POOL {
+        let (token, usdc) = (price.ok_or(PerpError::WrongAccount)?, quote_usdc.ok_or(PerpError::WrongAccount)?);
+        require!(*token.key == m.quote_feed && usdc.key.to_bytes() == m.quote_feed_id, PerpError::WrongAccount);
+        twap::spot_through_pool(base_reserve, quote_reserve, m.contract_base_atoms, token_amount(token)?, token_amount(usdc)?)
+    } else if m.quote_feed == Pubkey::default() {
         twap::spot(base_reserve, quote_reserve, m.contract_base_atoms)
     } else {
         let ai = price.ok_or(PerpError::WrongAccount)?;
@@ -70,7 +87,8 @@ pub struct AddMarket<'info> {
     pub base_vault: UncheckedAccount<'info>,
     /// CHECK: must be the pool's own vault for the quote token
     pub quote_vault: UncheckedAccount<'info>,
-    /// CHECK: the quote token's Pyth price account, for a pool not quoted in the collateral
+    /// CHECK: for a pool not quoted in the collateral: the quote token's Pyth price account, or its own PumpSwap pool
+    /// against the collateral (then the remaining accounts are that pool's token vault and collateral vault)
     pub quote_price: Option<UncheckedAccount<'info>>,
     pub system_program: Program<'info, System>,
 }
@@ -93,13 +111,24 @@ pub fn handle_add_market(
         ctx.accounts.base_vault.key().to_bytes() == base_vault && ctx.accounts.quote_vault.key().to_bytes() == quote_vault,
         PerpError::WrongAccount
     );
-    let in_collateral = quote_mint == ctx.accounts.config.usdc_mint;
-    let quote_feed = if in_collateral {
-        Pubkey::default()
+    let usdc_mint = ctx.accounts.config.usdc_mint;
+    let in_collateral = quote_mint == usdc_mint;
+    let mut quote_source = 0u8;
+    let (quote_feed, feed_id) = if in_collateral {
+        (Pubkey::default(), [0u8; 32])
     } else {
         let ai = ctx.accounts.quote_price.as_ref().ok_or(PerpError::WrongAccount)?;
-        require!(*ai.owner == PYTH_RECEIVER && quote_feed_id != [0u8; 32], PerpError::WrongAccount);
-        ai.key()
+        if *ai.owner == PUMPSWAP {
+            // the quote token's own pool: its base mint the quote token, quoted in the collateral
+            let d = ai.try_borrow_data()?;
+            require!(d.len() >= 203 && d[43..75] == quote_mint.to_bytes(), PerpError::UnknownPool);
+            let (token_vault, usdc_vault, _) = pools::vaults(pools::KIND_PUMPSWAP, &d, &usdc_mint.to_bytes()).ok_or(PerpError::UnknownPool)?;
+            quote_source = QUOTE_FROM_POOL;
+            (Pubkey::new_from_array(token_vault), usdc_vault)
+        } else {
+            require!(*ai.owner == PYTH_RECEIVER && quote_feed_id != [0u8; 32], PerpError::WrongAccount);
+            (ai.key(), quote_feed_id)
+        }
     };
 
     let config = &mut ctx.accounts.config;
@@ -112,7 +141,8 @@ pub fn handle_add_market(
     m.quote_vault = ctx.accounts.quote_vault.key();
     m.quote_mint = quote_mint;
     m.quote_feed = quote_feed;
-    m.quote_feed_id = if in_collateral { [0u8; 32] } else { quote_feed_id };
+    m.quote_feed_id = feed_id;
+    m.quote_source = quote_source;
     m.quote_decimals = quote_decimals;
     m.contract_base_atoms = contract_base_atoms;
     settings.apply(&mut m);
@@ -124,8 +154,15 @@ pub fn handle_add_market(
     m.head = (RING - 1) as u16;
 
     let now = Clock::get()?.unix_timestamp;
-    let price_ai = ctx.accounts.quote_price.as_ref().map(|a| a.to_account_info());
-    let (_, spot) = read_pool(&m, &ctx.accounts.pool, &ctx.accounts.base_vault, &ctx.accounts.quote_vault, price_ai.as_ref(), now)?.ok_or(PerpError::PoolUnreadable)?;
+    let a = &ctx.accounts;
+    let read = if quote_source == QUOTE_FROM_POOL {
+        let rest = ctx.remaining_accounts;
+        read_pool(&m, &a.pool, &a.base_vault, &a.quote_vault, rest.first(), rest.get(1), now)?
+    } else {
+        let price_ai = a.quote_price.as_ref().map(|a| a.to_account_info());
+        read_pool(&m, &a.pool, &a.base_vault, &a.quote_vault, price_ai.as_ref(), None, now)?
+    };
+    let (_, spot) = read.ok_or(PerpError::PoolUnreadable)?;
     let window = settings.window_sec;
     m.push(Obs { ts: now - window as i64, cum: 0 });
     m.push(Obs { ts: now, cum: spot as u128 * window as u128 });
@@ -183,7 +220,7 @@ pub fn handle_update(ctx: Context<ReadPool>) -> Result<()> {
     m.push(Obs { ts: now, cum });
     let a = &ctx.accounts;
     let price_ai = a.quote_price.as_ref().map(|a| a.to_account_info());
-    if let Some((_, spot)) = read_pool(&m, &a.pool, &a.base_vault, &a.quote_vault, price_ai.as_ref(), now)? {
+    if let Some((_, spot)) = read_pool(&m, &a.pool, &a.base_vault, &a.quote_vault, price_ai.as_ref(), ctx.remaining_accounts.first(), now)? {
         m.last_price = twap::clamp_step(spot, m.last_price, m.max_step_bps);
     }
     Ok(())
@@ -202,7 +239,7 @@ pub fn handle_sample(ctx: Context<SamplePool>) -> Result<()> {
     let a = &ctx.accounts.read;
     let mut m = a.market.load_mut()?;
     let price_ai = a.quote_price.as_ref().map(|a| a.to_account_info());
-    let (_, spot) = read_pool(&m, &a.pool, &a.base_vault, &a.quote_vault, price_ai.as_ref(), now)?.ok_or(PerpError::PoolUnreadable)?;
+    let (_, spot) = read_pool(&m, &a.pool, &a.base_vault, &a.quote_vault, price_ai.as_ref(), ctx.remaining_accounts.first(), now)?.ok_or(PerpError::PoolUnreadable)?;
     let mut b = m.buckets();
     buckets::record(&mut b, m.sample_window_sec, now, spot);
     m.set_buckets(&b);

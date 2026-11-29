@@ -173,6 +173,8 @@ pub struct Sample {
 }
 
 pub const MARKET_ACTIVE: u8 = 0;
+/// The quote token has no oracle: its dollars come from its own PumpSwap pool against the collateral
+pub const QUOTE_FROM_POOL: u8 = 1;
 /// Positions can close and be liquidated; nothing new opens
 pub const MARKET_CLOSE_ONLY: u8 = 1;
 
@@ -183,7 +185,9 @@ pub struct Market {
     pub base_vault: Pubkey,
     pub quote_vault: Pubkey,
     pub quote_mint: Pubkey,
-    /// The quote token's Pyth price account; the default key when the pool is quoted in the collateral
+    /// The quote token's Pyth price account and its feed id; the default key when the pool is quoted in the collateral.
+    /// With `quote_source` QUOTE_FROM_POOL: the quote token's own pool against the collateral, its vault for the token
+    /// here and its vault for the collateral in `quote_feed_id`
     pub quote_feed: Pubkey,
     pub quote_feed_id: [u8; 32],
     pub contract_base_atoms: u64,
@@ -216,7 +220,9 @@ pub struct Market {
     pub quote_decimals: u8,
     pub status: u8,
     pub bump: u8,
-    pub _pad: [u8; 5],
+    /// How the quote token's dollars are read: 0 from Pyth or none (the collateral), QUOTE_FROM_POOL from its pool
+    pub quote_source: u8,
+    pub _pad: [u8; 4],
     pub samples: [Sample; BUCKETS],
     pub obs: [Observation; RING],
 }

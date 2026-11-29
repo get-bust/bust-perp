@@ -136,10 +136,13 @@ async function send(ixs, signers, units = 400_000) {
 
 function poolKeys(s) {
   const m = s.market;
-  return [r(new PublicKey(m.pool)), r(new PublicKey(m.baseVault)), r(new PublicKey(m.quoteVault)), m.quotePrice ? r(new PublicKey(m.quotePrice)) : none()];
+  const quote = m.quotePool ? r(new PublicKey(m.quotePool.baseVault)) : m.quotePrice ? r(new PublicKey(m.quotePrice)) : none();
+  return [r(new PublicKey(m.pool)), r(new PublicKey(m.baseVault)), r(new PublicKey(m.quoteVault)), quote];
 }
-const updateIx = (s) => ix("update_mark", [w(new PublicKey(s.market.address)), ...poolKeys(s)]);
-const sampleIx = (s, k) => ix("sample_pool", [r(k, true), r(config()), w(new PublicKey(s.market.address)), ...poolKeys(s)]);
+/// A quote token priced through its own pool: that pool's collateral vault, after the instruction's own accounts
+const quoteExtra = (s) => (s.market.quotePool ? [r(new PublicKey(s.market.quotePool.quoteVault))] : []);
+const updateIx = (s) => ix("update_mark", [w(new PublicKey(s.market.address)), ...poolKeys(s), ...quoteExtra(s)]);
+const sampleIx = (s, k) => ix("sample_pool", [r(k, true), r(config()), w(new PublicKey(s.market.address)), ...poolKeys(s), ...quoteExtra(s)]);
 
 // ---------- commands
 
@@ -160,12 +163,28 @@ async function addMarket(file) {
   const quoteMint = new PublicKey(p.quoteMint);
   const s = state();
   const inUsdc = quoteMint.toBase58() === s.usdcMint;
+  // a quote token Pyth does not keep on chain is priced through its own pool against the collateral: that pool in
+  // the price account's place, its token and collateral vaults after the instruction's own accounts
+  const viaPool = !inUsdc && Boolean(p.quotePool);
   const feedId = Buffer.alloc(32);
-  if (!inUsdc) Buffer.from(p.quoteFeedId, "hex").copy(feedId);
+  if (!inUsdc && !viaPool) Buffer.from(p.quoteFeedId, "hex").copy(feedId);
   const decimals = (await spl.getMint(conn, quoteMint)).decimals;
-  const keys = [w(admin.publicKey, true), w(config()), w(market), r(pool), r(new PublicKey(p.baseVault)), r(new PublicKey(p.quoteVault)), inUsdc ? none() : r(new PublicKey(p.quotePrice)), r(SystemProgram.programId)];
-  const sig = await send([ix("add_market", keys, u64(1_000_000_000_000), quoteMint.toBuffer(), feedId, u8(decimals), settings(SETTINGS))], [admin]);
-  save({ ...s, market: { address: market.toBase58(), pool: p.pool, baseVault: p.baseVault, quoteVault: p.quoteVault, quotePrice: inUsdc ? null : p.quotePrice } });
+  const quoteKey = inUsdc ? none() : r(new PublicKey(viaPool ? p.quotePool.pool : p.quotePrice));
+  const extra = viaPool ? [r(new PublicKey(p.quotePool.baseVault)), r(new PublicKey(p.quotePool.quoteVault))] : [];
+  // a contract of this many coin atoms: 1M coins unless the pool file says otherwise (1,000 for coins under a cent)
+  const contract = BigInt(p.contractBaseAtoms || 1_000_000_000_000);
+  const keys = [w(admin.publicKey, true), w(config()), w(market), r(pool), r(new PublicKey(p.baseVault)), r(new PublicKey(p.quoteVault)), quoteKey, r(SystemProgram.programId), ...extra];
+  const sig = await send([ix("add_market", keys, u64(contract), quoteMint.toBuffer(), feedId, u8(decimals), settings(SETTINGS))], [admin]);
+  const entry = {
+    address: market.toBase58(),
+    pool: p.pool,
+    baseVault: p.baseVault,
+    quoteVault: p.quoteVault,
+    quotePrice: inUsdc || viaPool ? null : p.quotePrice,
+    quotePool: viaPool ? p.quotePool : null,
+    contractBaseAtoms: contract.toString(),
+  };
+  save({ ...s, market: entry, markets: { ...(s.markets || {}), [entry.address]: entry } });
   console.log(`market ${market.toBase58()} on pool ${p.pool} (${sig})`);
 }
 
@@ -208,7 +227,7 @@ async function open(sideName, margin, leverage, maxFee) {
   const u = decodeUser((await conn.getAccountInfo(userOf(t.publicKey))).data);
   const position = positionOf(t.publicKey, u.next_position_id);
   const side = sideName === "long" ? 0 : 1;
-  const keys = [r(t.publicKey, true), w(t.publicKey, true), r(config()), w(vault()), w(new PublicKey(s.market.address)), w(userOf(t.publicKey)), w(position), ...poolKeys(s), r(SystemProgram.programId)];
+  const keys = [r(t.publicKey, true), w(t.publicKey, true), r(config()), w(vault()), w(new PublicKey(s.market.address)), w(userOf(t.publicKey)), w(position), ...poolKeys(s), r(SystemProgram.programId), ...quoteExtra(s)];
   const fee = maxFee === undefined ? 2n ** 64n - 1n : BigInt(Math.round(maxFee * 1e6));
   // an update in front, so the mark is never too old to open on; it does nothing if one came within 15 s
   const sig = await send([updateIx(s), ix("open_position", keys, u8(side), u64(Math.round(margin * 1e6)), u16(leverage), u64(fee))], [t]);
