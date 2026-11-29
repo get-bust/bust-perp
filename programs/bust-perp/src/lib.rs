@@ -16,6 +16,19 @@ pub mod state;
 
 use anchor_lang::prelude::*;
 
+// Read by explorers, wallets and researchers looking for a way to report a bug. Left out of CPI builds so that a
+// program depending on this crate does not carry a second copy.
+#[cfg(not(feature = "no-entrypoint"))]
+solana_security_txt::security_txt! {
+    name: "Bust perp",
+    project_url: "https://getbust.trade",
+    contacts: "link:https://github.com/get-bust/bust-perp/security/advisories/new,twitter:getbusttrade",
+    policy: "https://github.com/get-bust/bust-perp/blob/main/SECURITY.md",
+    preferred_languages: "en",
+    source_code: "https://github.com/get-bust/bust-perp",
+    auditors: "None"
+}
+
 pub use constants::*;
 pub use instructions::*;
 pub use state::*;
