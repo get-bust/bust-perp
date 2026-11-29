@@ -1,0 +1,6 @@
+target/
+node_modules/
+# keypairs and the client's addresses stay on the machine that runs it
+keys/
+state/
+.DS_Store

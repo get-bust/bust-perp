@@ -19,7 +19,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
-const root = path.join(__dirname, "..", "..");
+const root = path.join(__dirname, "..");
 const req = require("module").createRequire(path.join(root, "package.json"));
 const { Connection, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction, ComputeBudgetProgram, sendAndConfirmTransaction } = req("@solana/web3.js");
 const spl = req("@solana/spl-token");
@@ -152,7 +152,8 @@ const sampleIx = (s, k) => ix("sample_pool", [r(k, true), r(config()), w(new Pub
 async function init() {
   const admin = house();
   const s = state();
-  const mint = new PublicKey(s.usdcMint || JSON.parse(fs.readFileSync(path.join(root, "devnet.json"))).collateralMint);
+  if (!s.usdcMint) throw new Error("put the collateral mint in the state file as usdcMint");
+  const mint = new PublicKey(s.usdcMint);
   const sig = await send([ix("initialize", [w(admin.publicKey, true), r(mint), w(config()), w(vault()), w(vaultTokens()), r(TOKEN), r(SystemProgram.programId)], params(PARAMS), keeper().publicKey.toBuffer())], [admin]);
   save({ ...s, program: PROGRAM.toBase58(), usdcMint: mint.toBase58(), admin: admin.publicKey.toBase58(), keeper: keeper().publicKey.toBase58() });
   console.log(`initialized: config ${config().toBase58()} vault ${vault().toBase58()} (${sig})`);

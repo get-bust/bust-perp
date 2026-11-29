@@ -1,0 +1,12 @@
+{
+  "name": "bust-perp",
+  "private": true,
+  "license": "BUSL-1.1",
+  "scripts": {
+    "client": "node client/perp.cjs"
+  },
+  "dependencies": {
+    "@solana/spl-token": "0.4.15",
+    "@solana/web3.js": "1.99.0"
+  }
+}
