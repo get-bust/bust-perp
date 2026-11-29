@@ -54,6 +54,8 @@ pub struct Open<'info> {
     /// CHECK: checked against the market, when it has one
     pub quote_price: Option<UncheckedAccount<'info>>,
     pub system_program: Program<'info, System>,
+    /// CHECK: the owner's bust-program account, when its session key signs; checked by address and owner
+    pub bust_user: Option<UncheckedAccount<'info>>,
 }
 
 /// Opens `margin` × `leverage` on `side` at the mark. On the side the mark is moving toward, the gap the keeper saw is
@@ -64,7 +66,8 @@ pub fn handle_open(ctx: Context<Open>, side: Side, margin: u64, leverage: u16, m
     let a = &ctx.accounts;
     let params = a.config.params;
     require!(!a.config.paused, PerpError::Paused);
-    require!(a.user.can_trade(&a.authority.key(), now), PerpError::Unauthorized);
+    let bust_user = a.bust_user.as_ref().map(|b| b.to_account_info());
+    require!(a.user.can_trade_with(&a.authority.key(), now, bust_user.as_ref()), PerpError::Unauthorized);
 
     let market_key = a.market.key();
     let mut m = a.market.load_mut()?;
@@ -250,6 +253,8 @@ pub struct Close<'info> {
     #[account(mut, seeds = [TICKET_SEED, position.owner.as_ref(), &user.next_ticket_id.to_le_bytes()], bump)]
     pub ticket: UncheckedAccount<'info>,
     pub system_program: Program<'info, System>,
+    /// CHECK: the owner's bust-program account, when its session key signs; checked by address and owner
+    pub bust_user: Option<UncheckedAccount<'info>>,
 }
 
 /// Closes at the mark, whatever its age and whether or not the program is paused: nobody is kept in a position. A
@@ -257,7 +262,8 @@ pub struct Close<'info> {
 pub fn handle_close(ctx: Context<Close>) -> Result<()> {
     let now = Clock::get()?.unix_timestamp;
     let a = ctx.accounts;
-    require!(a.user.can_trade(&a.authority.key(), now), PerpError::Unauthorized);
+    let bust_user = a.bust_user.as_ref().map(|b| b.to_account_info());
+    require!(a.user.can_trade_with(&a.authority.key(), now, bust_user.as_ref()), PerpError::Unauthorized);
     let mut m = a.market.load_mut()?;
     let exit = m.mark_now(now).ok_or(PerpError::ShortHistory)?;
     let pos = (*a.position).clone();

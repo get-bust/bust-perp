@@ -100,6 +100,8 @@ pub struct Env {
     pub quote_price: Option<Pubkey>,
     /// A pool quoted in a token with no oracle is priced through that token's own pool against the collateral
     pub quote_pool: Option<QuotePool>,
+    /// The bust-program account open and close pass, when a test sets one
+    pub bust_user_for_ixs: Option<Pubkey>,
 }
 
 #[derive(Clone, Copy)]
@@ -183,6 +185,7 @@ impl Env {
             now: NOW,
             quote_price: None,
             quote_pool: None,
+            bust_user_for_ixs: None,
         };
         env.mint = env.create_mint(6);
         env.coin = env.create_mint(6);
@@ -493,6 +496,7 @@ impl Env {
             quote_vault: self.quote_vault,
             quote_price: self.quote_price_account(),
             system_program: system_program::ID,
+            bust_user: self.bust_user_for_ixs,
         }
         .to_account_metas(None);
         metas.extend(self.quote_extra());
@@ -527,6 +531,7 @@ impl Env {
                 rent_payer: p.rent_payer,
                 ticket: ticket_pda(&p.owner, user.next_ticket_id),
                 system_program: system_program::ID,
+                bust_user: self.bust_user_for_ixs,
             }
             .to_account_metas(None),
         )
@@ -550,6 +555,72 @@ impl Env {
                 user: user_pda(&p.owner),
                 position: *position,
                 rent_payer: p.rent_payer,
+            }
+            .to_account_metas(None),
+        );
+        let keeper = self.keeper.insecure_clone();
+        self.send(&[ix], &[&keeper])
+    }
+
+    /// The owner's bust-program account at its real address, written as bust-program lays it out: a session key that
+    /// expires at `expires`. `program` is who owns the account (bust-program, or another to test that it is refused)
+    pub fn set_bust_user(&mut self, owner: &Pubkey, session: &Pubkey, expires: i64, program: Pubkey) -> Pubkey {
+        let key = Pubkey::find_program_address(&[bust_perp::BUST_USER_SEED, owner.as_ref()], &bust_perp::BUST_PROGRAM).0;
+        let mut d = vec![0u8; 8 + 32 + 8 * 3 + 32 + 8 * 4 + 1];
+        d[8..40].copy_from_slice(owner.as_ref());
+        d[64..96].copy_from_slice(session.as_ref());
+        d[96..104].copy_from_slice(&expires.to_le_bytes());
+        let lamports = self.svm.minimum_balance_for_rent_exemption(d.len());
+        self.svm.set_account(key, Account { lamports, data: d, owner: program, executable: false, rent_epoch: 0 }).unwrap();
+        key
+    }
+
+    /// The token account of the owner's bust-program deposit address
+    pub fn bust_deposit_tokens(&mut self, owner: &Pubkey) -> Pubkey {
+        let authority = Pubkey::find_program_address(&[bust_perp::BUST_DEPOSIT_SEED, owner.as_ref()], &bust_perp::BUST_PROGRAM).0;
+        let mint = self.mint;
+        self.token_account_of(&mint, &authority, 0)
+    }
+
+    pub fn withdraw_to_bust(&mut self, signer: &Keypair, owner: &Pubkey, to: &Pubkey, amount: u64, bust_user: Option<Pubkey>) -> Result<(), String> {
+        let ix = Instruction::new_with_bytes(
+            bust_perp::id(),
+            &bust_perp::instruction::WithdrawToBust { amount }.data(),
+            bust_perp::accounts::WithdrawToBust {
+                authority: signer.pubkey(),
+                config: config(),
+                vault: vault(),
+                vault_tokens: vault_tokens(),
+                user: user_pda(owner),
+                bust_deposit_tokens: *to,
+                usdc_mint: self.mint,
+                token_program: spl_token::ID,
+                bust_user,
+            }
+            .to_account_metas(None),
+        );
+        self.send(&[ix], &[signer])
+    }
+
+    /// The owner's deposit address authority: ["deposit", owner]
+    pub fn deposit_authority(&self, owner: &Pubkey) -> Pubkey {
+        pda(&[bust_perp::DEPOSIT_SEED, owner.as_ref()])
+    }
+
+    /// The keeper sweeps a deposit address into its owner's balance; anyone may
+    pub fn sweep(&mut self, owner: &Pubkey, deposit_tokens: &Pubkey) -> Result<(), String> {
+        let ix = Instruction::new_with_bytes(
+            bust_perp::id(),
+            &bust_perp::instruction::SweepDeposit {}.data(),
+            bust_perp::accounts::SweepDeposit {
+                config: config(),
+                vault: vault(),
+                vault_tokens: vault_tokens(),
+                user: user_pda(owner),
+                deposit_authority: self.deposit_authority(owner),
+                deposit_tokens: *deposit_tokens,
+                usdc_mint: self.mint,
+                token_program: spl_token::ID,
             }
             .to_account_metas(None),
         );

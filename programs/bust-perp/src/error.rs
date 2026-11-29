@@ -47,6 +47,8 @@ pub enum PerpError {
     NothingToWithdraw,
     #[msg("Only the keeper samples the pool")]
     NotKeeper,
+    #[msg("Too little at the deposit address to sweep")]
+    DepositTooSmall,
 }
 
 impl From<Refusal> for PerpError {

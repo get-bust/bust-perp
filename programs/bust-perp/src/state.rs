@@ -6,7 +6,7 @@ use bust_perp_rules::{
     twap::{self, Obs},
 };
 
-use crate::constants::RING;
+use crate::constants::{BUST_PROGRAM, BUST_USER_SEED, RING};
 
 /// The program's parameters, shared by every market.
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, InitSpace, Debug, PartialEq, Eq)]
@@ -333,6 +333,33 @@ impl UserAccount {
     pub fn can_trade(&self, signer: &Pubkey, now: i64) -> bool {
         *signer == self.owner || (self.session_key != Pubkey::default() && *signer == self.session_key && now < self.session_expires_at)
     }
+
+    /// `can_trade`, or the signer is the live session key on the owner's bust-program account, when one is passed
+    pub fn can_trade_with(&self, signer: &Pubkey, now: i64, bust_user: Option<&AccountInfo>) -> bool {
+        self.can_trade(signer, now) || bust_user.is_some_and(|b| bust_session_signs(b, &self.owner, signer, now))
+    }
+}
+
+/// The owner's bust-program account, read as bust-program lays it out (discriminator, owner at 8, balance, reserved and
+/// queued, session key at 64, its expiry at 96). True when it is that owner's account at bust-program's own address
+/// and `signer` is its live session key
+pub fn bust_session_signs(bust_user: &AccountInfo, owner: &Pubkey, signer: &Pubkey, now: i64) -> bool {
+    if *bust_user.owner != BUST_PROGRAM {
+        return false;
+    }
+    let (expected, _) = Pubkey::find_program_address(&[BUST_USER_SEED, owner.as_ref()], &BUST_PROGRAM);
+    if *bust_user.key != expected {
+        return false;
+    }
+    let Ok(d) = bust_user.try_borrow_data() else {
+        return false;
+    };
+    if d.len() < 104 || d[8..40] != owner.to_bytes() {
+        return false;
+    }
+    let key = &d[64..96];
+    let expires = i64::from_le_bytes(d[96..104].try_into().unwrap());
+    key != [0u8; 32] && key == signer.as_ref() && now < expires
 }
 
 #[account]

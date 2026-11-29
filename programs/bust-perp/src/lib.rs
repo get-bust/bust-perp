@@ -82,6 +82,17 @@ pub mod bust_perp {
         instructions::user::handle_withdraw(ctx, amount)
     }
 
+    /// Anyone: the USDC at an owner's deposit address into the vault, credited to that owner
+    pub fn sweep_deposit(ctx: Context<SweepDeposit>) -> Result<()> {
+        instructions::user::handle_sweep_deposit(ctx)
+    }
+
+    /// The owner or a session key (here or on bust-program): part of the balance to the owner's bust-program deposit
+    /// address
+    pub fn withdraw_to_bust(ctx: Context<WithdrawToBust>, amount: u64) -> Result<()> {
+        instructions::user::handle_withdraw_to_bust(ctx, amount)
+    }
+
     pub fn set_session(ctx: Context<ManageSession>, session_key: Pubkey, expires_at: i64) -> Result<()> {
         instructions::user::handle_set_session(ctx, session_key, expires_at)
     }

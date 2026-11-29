@@ -26,7 +26,8 @@ const spl = req("@solana/spl-token");
 
 const PROGRAM = new PublicKey("Hutus9CXrCqhnR6qHnhuU6pfqWXbgo3fXbn56KXNV7A9");
 const TOKEN = spl.TOKEN_PROGRAM_ID;
-const STATE = path.join(root, "state", "perp.json");
+// PERP_STATE names another state file (state/perp-mainnet.json for mainnet); devnet keeps state/perp.json
+const STATE = path.join(root, "state", process.env.PERP_STATE || "perp.json");
 
 const expand = (p) => (p.startsWith("~") ? path.join(os.homedir(), p.slice(1)) : p);
 const load = (p) => Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(expand(p)))));
@@ -60,6 +61,8 @@ const PARAMS = {
   oi_cap_ratio_ppm: 600_000, oi_floor: 2_000_000_000, oi_total_cap_ratio_ppm: 600_000, oi_total_floor: 10_000_000_000,
   max_debt: 5_000_000_000, max_mark_age_sec: 90, max_session_sec: 30 * 24 * 3600,
 };
+// PERP_PARAMS overrides fields of PARAMS for `init` (JSON, e.g. lower floors for a first mainnet run)
+Object.assign(PARAMS, process.env.PERP_PARAMS ? JSON.parse(process.env.PERP_PARAMS) : {});
 const params = (p) => Buffer.concat([u16(p.max_leverage), u64(p.min_margin), u32(p.win_fee_ppm), u32(p.loss_fee_ppm), u32(p.liq_buffer_ppm),
   u32(p.oi_cap_ratio_ppm), u64(p.oi_floor), u32(p.oi_total_cap_ratio_ppm), u64(p.oi_total_floor), u64(p.max_debt), u64(p.max_mark_age_sec), i64(p.max_session_sec)]);
 const SETTINGS = { window_sec: 1800, min_interval_sec: 15, max_step_bps: 100, sample_window_sec: 60, max_quote_age_sec: 120, max_quote_conf_bps: 100, pool_oi_cap_bps: 500, free_gap_bps: 50, max_gap_bps: 2000 };
@@ -168,7 +171,8 @@ async function addMarket(file) {
   const viaPool = !inUsdc && Boolean(p.quotePool);
   const feedId = Buffer.alloc(32);
   if (!inUsdc && !viaPool) Buffer.from(p.quoteFeedId, "hex").copy(feedId);
-  const decimals = (await spl.getMint(conn, quoteMint)).decimals;
+  // the mint's decimals from its data, so a Token-2022 quote token reads the same as a classic one
+  const decimals = (await conn.getAccountInfo(quoteMint)).data[44];
   const quoteKey = inUsdc ? none() : r(new PublicKey(viaPool ? p.quotePool.pool : p.quotePrice));
   const extra = viaPool ? [r(new PublicKey(p.quotePool.baseVault)), r(new PublicKey(p.quotePool.quoteVault))] : [];
   // a contract of this many coin atoms: 1M coins unless the pool file says otherwise (1,000 for coins under a cent)
@@ -227,7 +231,8 @@ async function open(sideName, margin, leverage, maxFee) {
   const u = decodeUser((await conn.getAccountInfo(userOf(t.publicKey))).data);
   const position = positionOf(t.publicKey, u.next_position_id);
   const side = sideName === "long" ? 0 : 1;
-  const keys = [r(t.publicKey, true), w(t.publicKey, true), r(config()), w(vault()), w(new PublicKey(s.market.address)), w(userOf(t.publicKey)), w(position), ...poolKeys(s), r(SystemProgram.programId), ...quoteExtra(s)];
+  // no bust-program account (the program's own id stands for none): the trader here signs as the owner
+  const keys = [r(t.publicKey, true), w(t.publicKey, true), r(config()), w(vault()), w(new PublicKey(s.market.address)), w(userOf(t.publicKey)), w(position), ...poolKeys(s), r(SystemProgram.programId), none(), ...quoteExtra(s)];
   const fee = maxFee === undefined ? 2n ** 64n - 1n : BigInt(Math.round(maxFee * 1e6));
   // an update in front, so the mark is never too old to open on; it does nothing if one came within 15 s
   const sig = await send([updateIx(s), ix("open_position", keys, u8(side), u64(Math.round(margin * 1e6)), u16(leverage), u64(fee))], [t]);
@@ -239,7 +244,7 @@ async function close(positionKey) {
   const pk = new PublicKey(positionKey);
   const p = decodePosition((await conn.getAccountInfo(pk)).data);
   const u = decodeUser((await conn.getAccountInfo(userOf(p.owner))).data);
-  const keys = [r(t.publicKey, true), w(t.publicKey, true), r(config()), w(vault()), w(p.market), w(userOf(p.owner)), w(pk), w(p.rent_payer), w(ticketOf(p.owner, u.next_ticket_id)), r(SystemProgram.programId)];
+  const keys = [r(t.publicKey, true), w(t.publicKey, true), r(config()), w(vault()), w(p.market), w(userOf(p.owner)), w(pk), w(p.rent_payer), w(ticketOf(p.owner, u.next_ticket_id)), r(SystemProgram.programId), none()];
   console.log(`closed ${positionKey} (${await send([updateIx(state()), ix("close_position", keys)], [t])})`);
 }
 

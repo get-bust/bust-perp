@@ -16,6 +16,18 @@ pub const POSITION_SEED: &[u8] = b"position";
 /// A queued win: one ticket per win the vault could not pay, numbered per owner
 #[constant]
 pub const TICKET_SEED: &[u8] = b"ticket";
+/// A user's deposit address: the USDC account of ["deposit", owner], swept into the vault by anyone, as in bust-program
+#[constant]
+pub const DEPOSIT_SEED: &[u8] = b"deposit";
+/// The least a sweep moves (1 USDC), so dust sent to a deposit address cannot make the keeper pay a fee for it
+pub const MIN_SWEEP: u64 = 1_000_000;
+
+/// bust-program, at the same address on devnet and mainnet. This program only reads it: a live session key on the
+/// owner's bust-program account trades here too, and a balance can move back to the owner's bust-program deposit
+/// address, which bust-program sweeps into that owner's balance (its rule A3)
+pub const BUST_PROGRAM: Pubkey = pubkey!("BVYJzfEnjGqmrkqn6mzAfsUToJjmrkqt8TNEhK5wddiw");
+pub const BUST_USER_SEED: &[u8] = b"user";
+pub const BUST_DEPOSIT_SEED: &[u8] = b"deposit";
 
 /// Observations of a market's average kept in its account. The window must fit in this many of the shortest intervals
 /// between updates, less two, so that the ring always reaches back to the window's start.

@@ -45,3 +45,15 @@ pub struct TicketClaimed {
     pub amount: u64,
     pub closed: bool,
 }
+
+#[event]
+pub struct DepositSwept {
+    pub owner: Pubkey,
+    pub amount: u64,
+}
+
+#[event]
+pub struct MovedToBust {
+    pub owner: Pubkey,
+    pub amount: u64,
+}

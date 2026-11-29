@@ -305,3 +305,102 @@ fn a_pool_quoted_in_a_token_is_priced_through_the_token_s_own_pool() {
     assert_eq!(env.user_state(&t.key()).queued, settle::fee_of(usdc(10.0), 980_000));
     env.assert_invariant();
 }
+
+#[test]
+fn usdc_sent_to_the_deposit_address_is_swept_into_the_owner_s_balance() {
+    let mut env = Env::new();
+    let t = env.trader(10.0);
+    let authority = env.deposit_authority(&t.key());
+    let mint = env.mint;
+    // USDC sent from an exchange lands at the deposit address; the keeper, not the owner, sweeps it
+    let address = env.token_account_of(&mint, &authority, usdc(25.0));
+    env.sweep(&t.key(), &address).unwrap();
+    assert_eq!(env.user_state(&t.key()).balance, usdc(35.0));
+    assert_eq!(env.token_balance(&address), 0);
+    // less than 1 USDC is left where it is, and a USDC account the deposit PDA does not own cannot be swept
+    let dust = env.token_account_of(&mint, &authority, 500_000);
+    expect_err(env.sweep(&t.key(), &dust), "DepositTooSmall");
+    let other = env.token_account_of(&mint, &Pubkey::new_unique(), usdc(5.0));
+    expect_err(env.sweep(&t.key(), &other), "ConstraintTokenOwner");
+    // the swept USDC trades like any deposit
+    env.tick();
+    env.open(&t, Side::Long, usdc(30.0), 2).unwrap();
+    env.assert_invariant();
+}
+
+#[test]
+fn a_live_bust_session_trades_here_and_nothing_else_does() {
+    let mut env = Env::new();
+    let t = env.trader(50.0);
+    let session = Keypair::new();
+    env.svm.airdrop(&session.pubkey(), 1_000_000_000).unwrap();
+    env.tick();
+    // the session key on the owner's bust-program account opens and closes, with no session set here
+    let now = env.now;
+    let bust_user = env.set_bust_user(&t.key(), &session.pubkey(), now + 3600, bust_perp::BUST_PROGRAM);
+    env.bust_user_for_ixs = Some(bust_user);
+    let ix = env.open_ix(&t.key(), &session.pubkey(), Side::Long, usdc(5.0), 5, u64::MAX);
+    env.send(&[ix], &[&session]).unwrap();
+    let position = position_pda(&t.key(), 0);
+    let ix = env.close_ix(&session.pubkey(), &session.pubkey(), &position);
+    env.send(&[ix], &[&session]).unwrap();
+    // expired, owned by another program, or another owner's account: refused
+    let refused = |env: &mut Env, expires: i64, program: Pubkey, of: Pubkey| {
+        env.set_bust_user(&of, &session.pubkey(), expires, program);
+        let ix = env.open_ix(&t.key(), &session.pubkey(), Side::Long, usdc(5.0), 5, u64::MAX);
+        expect_err(env.send(&[ix], &[&session]), "Unauthorized");
+    };
+    refused(&mut env, now - 1, bust_perp::BUST_PROGRAM, t.key());
+    refused(&mut env, now + 3600, Pubkey::new_unique(), t.key());
+    let stranger = Keypair::new().pubkey();
+    env.set_bust_user(&t.key(), &Pubkey::new_unique(), now + 3600, bust_perp::BUST_PROGRAM);
+    let other = env.set_bust_user(&stranger, &session.pubkey(), now + 3600, bust_perp::BUST_PROGRAM);
+    env.bust_user_for_ixs = Some(other);
+    let ix = env.open_ix(&t.key(), &session.pubkey(), Side::Long, usdc(5.0), 5, u64::MAX);
+    expect_err(env.send(&[ix], &[&session]), "Unauthorized");
+    env.assert_invariant();
+}
+
+#[test]
+fn a_balance_goes_back_only_to_the_owner_s_bust_deposit_address() {
+    let mut env = Env::new();
+    let t = env.trader(40.0);
+    let session = Keypair::new();
+    env.svm.airdrop(&session.pubkey(), 1_000_000_000).unwrap();
+    let now = env.now;
+    let bust_user = env.set_bust_user(&t.key(), &session.pubkey(), now + 3600, bust_perp::BUST_PROGRAM);
+    let to = env.bust_deposit_tokens(&t.key());
+    // the bust session key moves 15 there: the balance falls by 15, the deposit address holds 15
+    env.withdraw_to_bust(&session, &t.key(), &to, usdc(15.0), Some(bust_user)).unwrap();
+    assert_eq!(env.user_state(&t.key()).balance, usdc(25.0));
+    assert_eq!(env.token_balance(&to), usdc(15.0));
+    // another USDC account, more than the balance, or a stranger's key: refused
+    let mint = env.mint;
+    let elsewhere = env.token_account_of(&mint, &session.pubkey(), 0);
+    expect_err(env.withdraw_to_bust(&session, &t.key(), &elsewhere, usdc(1.0), Some(bust_user)), "WrongAccount");
+    expect_err(env.withdraw_to_bust(&session, &t.key(), &to, usdc(26.0), Some(bust_user)), "InsufficientBalance");
+    let stranger = Keypair::new();
+    env.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    expect_err(env.withdraw_to_bust(&stranger, &t.key(), &to, usdc(1.0), Some(bust_user)), "Unauthorized");
+    // the owner may too, with no bust-program account
+    env.withdraw_to_bust(&t.kp.insecure_clone(), &t.key(), &to, usdc(5.0), None).unwrap();
+    assert_eq!(env.token_balance(&to), usdc(20.0));
+    env.assert_invariant();
+}
+
+#[test]
+fn anyone_may_open_an_empty_account_for_an_owner() {
+    let mut env = Env::new();
+    let owner = Pubkey::new_unique();
+    let payer = Keypair::new();
+    env.svm.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
+    let ix = Instruction::new_with_bytes(
+        bust_perp::id(),
+        &bust_perp::instruction::CreateUser {}.data(),
+        bust_perp::accounts::CreateUser { owner, payer: payer.pubkey(), user: user_pda(&owner), system_program: system_program::ID }.to_account_metas(None),
+    );
+    env.send(&[ix], &[&payer]).unwrap();
+    assert_eq!(env.user_state(&owner).owner, owner);
+    assert_eq!(env.user_state(&owner).balance, 0);
+}
+
